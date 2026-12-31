@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 # kernels (sgl_kernel.host_allreduce) at ~10 GB/s. Off by default.
 _HOST_AR_ENV = "SGLANG_XPU_HOST_ALLREDUCE"
 _HOST_AR_MIN_BYTES = int(os.environ.get("SGLANG_XPU_HOST_ALLREDUCE_MIN_BYTES", 1 << 20))
+# Decode-size all-reduces (at most this many bytes) also go through host memory, eagerly
+# or from captured decode graphs (the kernels keep their call counter on the device).
+# 64 KiB (16 rows of a 2048-wide bf16 hidden) is where it stops beating oneCCL on 2x B60;
+# 0 leaves them on oneCCL.
+_HOST_AR_SMALL_MAX_BYTES = int(os.environ.get("SGLANG_XPU_HOST_ALLREDUCE_SMALL_MAX_BYTES", 65536))
 # debug: also reduce through oneCCL and log any call whose result differs
 _HOST_AR_CHECK = os.environ.get("SGLANG_XPU_HOST_ALLREDUCE_CHECK", "0") == "1"
 _host_ar = {}  # ProcessGroup -> HostAllReduce | None (unusable)
@@ -58,9 +63,10 @@ def _host_all_reduce(tensor: torch.Tensor, group: ProcessGroup) -> bool:
     both take the same path."""
     if os.environ.get(_HOST_AR_ENV, "0") != "1":
         return False
-    if tensor.dtype != torch.bfloat16 or tensor.numel() * 2 < _HOST_AR_MIN_BYTES:
+    if tensor.dtype != torch.bfloat16:
         return False
-    if torch.xpu.is_current_stream_capturing():
+    nbytes = tensor.numel() * 2
+    if _HOST_AR_SMALL_MAX_BYTES < nbytes < _HOST_AR_MIN_BYTES:
         return False
     har = _get_host_ar(group)
     if har is None or not har.fits(tensor):
