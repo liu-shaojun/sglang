@@ -86,14 +86,17 @@ class _PendingCombine(NamedTuple):
     gate: _SM120Gate
 
 
-def _is_xpu_prefill_forward() -> bool:
-    # An eager extend forward; the boundary op is never captured into a graph.
+def _is_xpu_boundary_forward() -> bool:
+    # An eager extend forward, or a decode forward (eager or captured). The boundary op's
+    # only persistent state (its arrival counters, fixed size, self-resetting) is made by
+    # its first call, which a decode graph's eager warmup runs before the capture.
     forward_batch = get_forward().forward_batch
-    return (
-        forward_batch is not None
-        and forward_batch.forward_mode.is_extend()
-        and not torch.xpu.is_current_stream_capturing()
-    )
+    if forward_batch is None:
+        return False
+    mode = forward_batch.forward_mode
+    if mode.is_decode():
+        return True
+    return mode.is_extend() and not torch.xpu.is_current_stream_capturing()
 
 
 class _XpuInject(NamedTuple):
@@ -810,7 +813,7 @@ class GatedResidual(nn.Module):
             and next_norm.weight.numel() == self.hc_count * self.hidden_size
             and next_norm.variance_epsilon == self.config.rms_norm_eps
             and block_output.shape[0] > 0
-            and _is_xpu_prefill_forward()
+            and _is_xpu_boundary_forward()
             and _xpu_hc_ok(
                 self.block_inject_weight.weight,
                 next_norm.weight,
