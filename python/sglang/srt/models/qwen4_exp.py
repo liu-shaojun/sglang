@@ -1281,6 +1281,18 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         return self.reduce(self.gather(input_ids))
 
 
+class Qwen4ExpHostTokenEmbedding(Qwen4ExpPinnedHostEmbedding):
+    """The token embedding as a pinned host table: the PLE gather kernel reads this
+    rank's vocabulary shard (rows outside it are zero), then the TP all-reduce
+    VocabParallelEmbedding does."""
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        output = self.gather(input_ids)
+        if output.numel() > 0 and self.tp_size > 1:
+            output = tensor_model_parallel_all_reduce(output)
+        return output
+
+
 class Qwen4ExpPLELayer(nn.Module):
     def __init__(
         self,
@@ -1578,8 +1590,14 @@ class Qwen4ExpPLELayer(nn.Module):
         self,
         batch: Optional[_PLEBatch],
         forward_batch: ForwardBatch,
+        on_current_stream: bool = False,
     ) -> None:
-        """Gather PLE rows via UVA while the preceding decoder layer runs."""
+        """Gather PLE rows via UVA while the preceding decoder layer runs.
+
+        ``on_current_stream`` queues the gather on the current stream instead of the
+        prefetch stream: callers whose layer kernels spin-wait (the XPU monokernels)
+        must not give the engine a second context to switch to, a spinning kernel
+        cannot be preempted within the driver's preempt timeout."""
         if self._prefetch_stream is None:
             return
         if self._prefetch_state is not None:
@@ -1605,11 +1623,14 @@ class Qwen4ExpPLELayer(nn.Module):
         output_view = prefetched.view(lookup_tokens, self.ple_embedding.ngram_heads, -1)
         offloaded_embedding = self.ple_embedding.ngram_embedding
 
-        stream = self._prefetch_stream
-        stream.wait_stream(torch.get_device_module().current_stream())
-        lookup_ids.record_stream(stream)
-        with torch.get_device_module().stream(stream):
+        if on_current_stream:
             offloaded_embedding.gather(lookup_ids, out=output_view)
+        else:
+            stream = self._prefetch_stream
+            stream.wait_stream(torch.get_device_module().current_stream())
+            lookup_ids.record_stream(stream)
+            with torch.get_device_module().stream(stream):
+                offloaded_embedding.gather(lookup_ids, out=output_view)
         self._prefetch_state = prefetched, semantic_tokens, physical_tokens
 
     def _consume_prefetched_embeddings(
@@ -2441,11 +2462,33 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
     def _build_embed_tokens(self, config: Qwen4ExpTextConfig) -> nn.Module:
         if not self.pp_group.is_first_rank:
             return PPMissingLayer()
-        return VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            org_num_embeddings=config.vocab_size,
-            use_attn_tp_group=is_dp_attention_enabled(),
+        # SGLANG_QWEN4_OFFLOAD_EMBED_TOKENS=1 (with --ple-offload-embedding) keeps the
+        # token embedding in pinned host memory too: a 16 GB-class card at TP2 gets
+        # its ~0.5 GB shard back for KV / prefill activations; the gather reads one
+        # row per token over PCIe.
+        offload = (
+            os.environ.get("SGLANG_QWEN4_OFFLOAD_EMBED_TOKENS", "0") == "1"
+            and bool(getattr(config, "ple_offload_embedding", False))
+            and not is_dp_attention_enabled()
+            and not get_memory().enable_hi_engram
+        )
+        with torch.device("meta") if offload else nullcontext():
+            embedding = VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+                org_num_embeddings=config.vocab_size,
+                use_attn_tp_group=is_dp_attention_enabled(),
+            )
+        if not offload:
+            return embedding
+        embedding.register_buffer(
+            "weight_scale", torch.ones(1, dtype=torch.bfloat16), persistent=False
+        )
+        return Qwen4ExpHostTokenEmbedding(
+            embedding,
+            backend=getattr(config, "ple_offload_backend", "pinned"),
+            table_dir=getattr(config, "ple_offload_dir", None),
+            xpu_exact_size=config.source_model_type is not None,
         )
 
     def __init__(
@@ -2707,6 +2750,54 @@ def _expert_mapping_matcher(expert_params_mapping):
 
     return match
 
+
+
+class _XpuFp8LmHeadMethod:
+    """Weight-only FP8 (W8A16) lm_head on Xe2: per-row e4m3 weights with fp32
+    scales, run through sgl_kernel.gemm.fp8_linear. Halves the lm_head weight
+    read, which dominates its decode time."""
+
+    def process_weights_after_loading(self, layer) -> None:
+        # The weights are quantized at the end of load_weights already.
+        return None
+
+    def apply(self, layer, x, bias=None):
+        from sgl_kernel.gemm import fp8_linear
+
+        shape = x.shape
+        out = fp8_linear(
+            x.reshape(-1, shape[-1]), layer.weight, layer.weight_scale_fp8, bias
+        )
+        return out.reshape(*shape[:-1], out.shape[-1])
+
+
+def _quantize_lm_head_fp8(lm_head) -> None:
+    w = getattr(lm_head, "weight", None)
+    if w is None or w.device.type != "xpu" or w.dtype != torch.bfloat16:
+        logger.warning("SGLANG_XPU_FP8_LM_HEAD: lm_head not eligible, skipped")
+        return
+    from sgl_kernel.gemm import fp8_linear_supported
+
+    n, k = w.shape
+    if not fp8_linear_supported(n, k):
+        logger.warning("SGLANG_XPU_FP8_LM_HEAD: shape %s unsupported", tuple(w.shape))
+        return
+    fmax = torch.finfo(torch.float8_e4m3fn).max
+    with torch.no_grad():
+        q = torch.empty((n, k), dtype=torch.float8_e4m3fn, device=w.device)
+        scale = torch.empty((n,), dtype=torch.float32, device=w.device)
+        step = 8192
+        for i in range(0, n, step):
+            rows = w[i : i + step].float()
+            s = rows.abs().amax(dim=1).clamp_min(1e-12) / fmax
+            q[i : i + step] = (rows / s[:, None]).to(torch.float8_e4m3fn)
+            scale[i : i + step] = s
+    del lm_head.weight
+    lm_head.weight = nn.Parameter(q, requires_grad=False)
+    lm_head.register_buffer("weight_scale_fp8", scale, persistent=False)
+    lm_head.quant_method = _XpuFp8LmHeadMethod()
+    torch.xpu.empty_cache()
+    logger.info("SGLANG_XPU_FP8_LM_HEAD: lm_head %s quantized to fp8 per-row", (n, k))
 
 class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
@@ -3181,6 +3272,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for module in self.modules():
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
+
+        if os.environ.get("SGLANG_XPU_FP8_LM_HEAD", "0") == "1":
+            _quantize_lm_head_fp8(self.lm_head)
 
         return loaded_params
 

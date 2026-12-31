@@ -1398,7 +1398,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     metadata.indexer_metadata.token_to_kv_pool, seq_lens.device
                 )
             )
-        return seq_lens.is_cuda and supports_graph_metadata_kernels(
+        return (seq_lens.is_cuda or seq_lens.is_xpu) and supports_graph_metadata_kernels(
             metadata.indexer_metadata.token_to_kv_pool, seq_lens.device
         )
 

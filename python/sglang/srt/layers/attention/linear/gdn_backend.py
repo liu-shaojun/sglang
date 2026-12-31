@@ -105,6 +105,7 @@ if is_cuda() or is_hip() or is_xpu():
 
 MAX_FUSED_QKV_SPLIT_DIM = 8192
 _fused_decode_proj_conv_logged = False
+_xpu_gdn_chain_logged = False
 _fused_decode_proj_conv_fallback_logged = False
 _fused_decode_proj_conv_layers_logged: set[int] = set()
 _fused_decode_real_tensor_verified_layers: set[int] = set()
@@ -1658,6 +1659,64 @@ class GDNAttnBackend(MambaAttnBackendBase):
             else None,
         )
         return (*result, h_track_buf)
+
+    def forward_extend_xpu_gdn_chain(
+        self,
+        *,
+        layer: RadixLinearAttention,
+        forward_batch: ForwardBatch,
+        projected_qkvz: torch.Tensor,
+        projected_ba: torch.Tensor,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+    ) -> Optional[torch.Tensor]:
+        """Gated-RMSNorm output [M, 2048] of a single-sequence Qwen4 prefill chunk from
+        sgl_kernel.qwen4_gdn_prefill_chain, or None when the chunk needs forward_extend."""
+        from sgl_kernel import (
+            qwen4_gdn_prefill_chain,
+            qwen4_gdn_prefill_chain_supported,
+        )
+
+        metadata = self.forward_metadata
+        if (
+            self.prefill_graph_metadata is not None
+            or self.mis_metadata is not None
+            or metadata.has_mamba_track_mask
+            or metadata.conv_block_table is not None
+            or layer.bias is not None
+            or norm_eps != 1e-6
+            or forward_batch.extend_num_tokens != projected_qkvz.shape[0]
+            or not qwen4_gdn_prefill_chain_supported(
+                projected_qkvz, metadata.query_start_loc
+            )
+        ):
+            return None
+        layer_cache = self.state_layer_cache(layer.layer_id)
+        conv_states = layer_cache.conv[0]
+        ssm_states = layer_cache.temporal
+        if not (conv_states.is_contiguous() and ssm_states.is_contiguous()):
+            return None
+        global _xpu_gdn_chain_logged
+        if not _xpu_gdn_chain_logged:
+            rank0_log("Using fused XPU GDN prefill chain (qwen4_gdn_prefill_chain).")
+            _xpu_gdn_chain_logged = True
+        has_initial_state = forward_batch.extend_prefix_lens > 0
+        if forward_batch.retained_recurrent_state is not None:
+            has_initial_state = has_initial_state | forward_batch.retained_recurrent_state
+        return qwen4_gdn_prefill_chain(
+            projected_qkvz,
+            projected_ba,
+            layer.conv_weights,
+            layer.A_log,
+            layer.dt_bias,
+            norm_weight,
+            conv_states,
+            ssm_states,
+            metadata.query_start_loc,
+            metadata.mamba_cache_indices[:1],
+            has_initial_state,
+            norm_eps,
+        )
 
     def forward_extend(
         self,

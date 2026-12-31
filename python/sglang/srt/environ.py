@@ -377,6 +377,12 @@ class Envs:
     # Qwen4 on SM120: fold each gated hyper-connection combine into the next
     # stage's mix for 1..16 rows (decode and speculative verify).
     SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION = EnvBool(False)
+    # Qwen4 on XPU prefill: run each gated hyper-connection combine, the next stage's
+    # norm, mix and inject projection as one sgl_kernel hc_boundary.
+    SGLANG_XPU_HC_BOUNDARY = EnvBool(False)
+    # Qwen4 on XPU: run a single-sequence GDN prefill chunk (in_proj outputs to the
+    # gated RMSNorm) as one sgl_kernel qwen4_gdn_prefill_chain.
+    SGLANG_XPU_GDN_CHAIN = EnvBool(False)
     # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)

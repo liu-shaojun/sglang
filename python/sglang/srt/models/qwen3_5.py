@@ -209,6 +209,7 @@ _gdn_online_mxfp4 = (
 )
 _is_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
+_xpu_gdn_chain = _is_xpu and envs.SGLANG_XPU_GDN_CHAIN.get()
 
 # Head-group ratios (num_v_heads // num_k_heads) served by the fused
 # split/reshape/cat Triton kernel. On AMD/aiter the ratio-8 layout is also
@@ -1019,6 +1020,44 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             projected_states_ba, _ = self.in_proj_ba(hs_bf16)
         return projected_states_qkvz, projected_states_ba
 
+    def _xpu_gdn_chain(
+        self,
+        *,
+        forward_batch: ForwardBatch,
+        projected_qkvz: torch.Tensor,
+        projected_ba: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        """Gated-RMSNorm output of an eager single-sequence prefill chunk from the fused
+        XPU op, or None to run the general chain."""
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
+        )
+        from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+
+        mode = forward_batch.forward_mode
+        if (
+            not mode.is_extend()
+            or mode.is_target_verify()
+            or not isinstance(projected_qkvz, torch.Tensor)
+            or not isinstance(projected_ba, torch.Tensor)
+            or torch.xpu.is_current_stream_capturing()
+        ):
+            return None
+        backend = get_attn_backend()
+        if isinstance(backend, HybridLinearAttnBackend):
+            backend = backend.linear_attn_backend
+        if not isinstance(backend, GDNAttnBackend):
+            return None
+        return backend.forward_extend_xpu_gdn_chain(
+            layer=self.attn,
+            forward_batch=forward_batch,
+            projected_qkvz=projected_qkvz,
+            projected_ba=projected_ba,
+            norm_weight=self.norm.weight,
+            norm_eps=self.norm.eps,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1033,6 +1072,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         projected_states_qkvz, projected_states_ba = self._forward_input_proj(
             hidden_states
         )
+        if _xpu_gdn_chain:
+            core_attn_out = self._xpu_gdn_chain(
+                forward_batch=forward_batch,
+                projected_qkvz=projected_states_qkvz,
+                projected_ba=projected_states_ba,
+            )
+            if core_attn_out is not None:
+                return self.out_proj(core_attn_out)[0]
 
         use_strided_prefill_z = False
         packed_verify = False

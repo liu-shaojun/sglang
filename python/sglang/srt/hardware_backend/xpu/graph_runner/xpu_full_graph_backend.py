@@ -174,6 +174,14 @@ class FullXPUGraphBackend(BaseGraphBackend):
         init_xpu_graph_runtime(self)
         if self._pool is None:
             self._pool = get_or_create_global_graph_memory_pool(self._device_module)
+        if self._tp_group.world_size > 1:
+            from sglang.srt.distributed.device_communicators.xpu_communicator import (
+                init_host_all_reduce,
+            )
+
+            init_host_all_reduce(self._tp_group.device_group)
+            self._device_module.synchronize()
+            self._tp_group.barrier()
         self._capture_stream = stream
         try:
             yield

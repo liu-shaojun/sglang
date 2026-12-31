@@ -13,6 +13,8 @@ The launchers refresh graph buffers on device before replay.
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -153,7 +155,12 @@ def supports_graph_metadata_kernels(pool, device) -> bool:
 
     from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 
-    return torch.device(device).type in ("cuda", "npu") and isinstance(
+    device_type = torch.device(device).type
+    # XPU runs the same Triton kernels; opt-in until validated on every XPU target.
+    xpu_ok = device_type == "xpu" and os.environ.get(
+        "SGLANG_XPU_QSA_GRAPH_METADATA_KERNELS", "0"
+    ) == "1"
+    return (device_type in ("cuda", "npu") or xpu_ok) and isinstance(
         pool, QSATokenToKVPool
     )
 

@@ -21,6 +21,7 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
+from sglang.srt.runtime_context import get_forward
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 from sglang.srt.utils.aiter import use_aiter
 
@@ -83,6 +84,35 @@ class _PendingCombine(NamedTuple):
     block_output: torch.Tensor
     residual: torch.Tensor
     gate: _SM120Gate
+
+
+def _is_xpu_prefill_forward() -> bool:
+    # An eager extend forward; the boundary op is never captured into a graph.
+    forward_batch = get_forward().forward_batch
+    return (
+        forward_batch is not None
+        and forward_batch.forward_mode.is_extend()
+        and not torch.xpu.is_current_stream_capturing()
+    )
+
+
+class _XpuInject(NamedTuple):
+    """This stage's inject logits [rows, hc_count] BF16, from the fused XPU boundary."""
+
+    logits: torch.Tensor
+
+    def tensor_split(self, sections: int) -> list["_XpuInject"]:
+        """Row slices that follow the residual through attention-TP scatter."""
+        return [_XpuInject(logits) for logits in self.logits.tensor_split(sections)]
+
+
+class _XpuPendingBoundary(NamedTuple):
+    """An XPU prefill combine deferred into the next stage's mix, which runs it with
+    its own norm, mix and inject projection as one hc_boundary into the placeholder."""
+
+    block_output: torch.Tensor
+    residual: torch.Tensor
+    inject_logits: torch.Tensor
 
 
 @lru_cache(None)
@@ -208,6 +238,17 @@ class GatedResidual(nn.Module):
         )
         self.hc_norm = GroupedGemmaRMSNorm(
             norm_dim, eps=self.config.rms_norm_eps, group_size=norm_group_size
+        )
+        # The only shape sgl_kernel.hc_boundary is built for.
+        self._xpu_boundary_ok = (
+            envs.SGLANG_XPU_HC_BOUNDARY.get()
+            and torch.xpu.is_available()
+            and self.hc_count == 4
+            and self.hidden_size == 2048
+            and config.hc_lowrank == 256
+            and config.hc_per_branch_norm
+            and config.params_dtype == torch.bfloat16
+            and config.rms_norm_eps == 1e-6
         )
 
         if use_mix:
@@ -453,6 +494,72 @@ class GatedResidual(nn.Module):
             None if gate is None else _SM120Gate(gate),
         )
 
+    def _xpu_boundary_mix(
+        self, hyper_input: torch.Tensor, pending: _XpuPendingBoundary
+    ):
+        """Fused XPU boundary writing the combined streams into ``hyper_input``;
+        None when this stage's weights do not fit it."""
+        inject = self.block_inject_weight.weight if self._use_combine else None
+        if not (
+            self._xpu_boundary_ok
+            and _xpu_hc_ok(
+                self.hc_norm.weight,
+                *(() if inject is None else (inject,)),
+                rank2=(
+                    self.input_mix_weight_down.weight,
+                    self.input_mix_weight_up.weight,
+                ),
+            )
+        ):
+            return None
+        from sgl_kernel import hc_boundary
+
+        _, mixed_input, inject_logits = hc_boundary(
+            pending.residual,
+            pending.block_output,
+            pending.inject_logits,
+            self.hc_norm.weight,
+            self.input_mix_weight_down.weight,
+            self.input_mix_weight_up.weight,
+            inject,
+            self.hc_norm.variance_epsilon,
+            self.hc_count,
+            combined=hyper_input,
+        )
+        # The XPU combine reads the inject logits, never the normed slot.
+        return mixed_input, (
+            hyper_input,
+            hyper_input,
+            None if inject_logits is None else _XpuInject(inject_logits),
+        )
+
+    def _xpu_combine_norm(
+        self, hyper_input: torch.Tensor, pending: _XpuPendingBoundary
+    ) -> torch.Tensor:
+        """Unfused fallback of a pending XPU boundary: fills ``hyper_input`` and
+        returns this stage's normed streams."""
+        from sgl_kernel import hc_combine_norm as xpu_hc_combine_norm
+
+        combined, normed = xpu_hc_combine_norm(
+            pending.residual,
+            pending.block_output,
+            pending.inject_logits,
+            self.hc_norm.weight,
+            self.hc_norm.variance_epsilon,
+            self.hc_count,
+        )
+        hyper_input.copy_(combined)
+        return normed
+
+    def _xpu_inject_logits(
+        self,
+        hyper_input_normed: torch.Tensor,
+        partials: Optional[_XpuInject],
+    ) -> torch.Tensor:
+        if partials is not None:
+            return partials.logits
+        return F.linear(hyper_input_normed, self.block_inject_weight.weight)
+
     def mix(
         self,
         hyper_input: torch.Tensor,
@@ -475,6 +582,12 @@ class GatedResidual(nn.Module):
             and flydsl_hc_mix_supported(hyper_input, True)
         ):
             return self._fused_mix(hyper_input, sumsq=prepared_norm)
+
+        if isinstance(prepared_norm, _XpuPendingBoundary):
+            fused = self._xpu_boundary_mix(hyper_input, prepared_norm)
+            if fused is not None:
+                return fused
+            prepared_norm = self._xpu_combine_norm(hyper_input, prepared_norm)
 
         if isinstance(prepared_norm, _PendingCombine):
             fused = self._sm120_boundary_mix(hyper_input, prepared_norm)
@@ -691,7 +804,28 @@ class GatedResidual(nn.Module):
                 )
             return self.combine(block_output, residuals), None
         if (
+            self._xpu_boundary_ok
+            and next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and next_norm.weight.numel() == self.hc_count * self.hidden_size
+            and next_norm.variance_epsilon == self.config.rms_norm_eps
+            and block_output.shape[0] > 0
+            and _is_xpu_prefill_forward()
+            and _xpu_hc_ok(
+                self.block_inject_weight.weight,
+                next_norm.weight,
+                rank2=(block_output, hyper_input, hyper_input_normed),
+            )
+        ):
+            # The next stage's mix fills the placeholder before any read of it.
+            return torch.empty_like(hyper_input), _XpuPendingBoundary(
+                block_output,
+                hyper_input,
+                self._xpu_inject_logits(hyper_input_normed, partials),
+            )
+        if (
             partials is not None
+            and not isinstance(partials, _XpuInject)
             and next_norm is not None
             and next_norm.group_size == self.hidden_size
             and next_norm.weight.dtype == torch.bfloat16
@@ -727,7 +861,7 @@ class GatedResidual(nn.Module):
             return xpu_hc_combine_norm(
                 hyper_input,
                 block_output,
-                F.linear(hyper_input_normed, self.block_inject_weight.weight),
+                self._xpu_inject_logits(hyper_input_normed, partials),
                 next_norm.weight,
                 next_norm.variance_epsilon,
                 self.hc_count,
@@ -768,6 +902,12 @@ class GatedResidual(nn.Module):
             )[0]
         if isinstance(partials, _SM120Gate):
             return _apply_sm120_gate(block_output, hyper_input, partials.dots)
+        if isinstance(partials, _XpuInject):
+            from sgl_kernel import hc_combine as xpu_hc_combine
+
+            return xpu_hc_combine(
+                hyper_input, block_output, partials.logits, self.hc_count
+            )
         if partials is not None:
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply,
